@@ -172,6 +172,7 @@ declare global {
           initialize: (config: object) => void
           renderButton: (el: HTMLElement, config: object) => void
           disableAutoSelect: () => void
+          prompt: () => void
         }
       }
     }
@@ -184,6 +185,25 @@ declare global {
 const GAS_URL = process.env.NEXT_PUBLIC_GAS_URL ?? ""
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? ""
 const DRIVE_FOLDER_ID = process.env.NEXT_PUBLIC_DRIVE_FOLDER_ID ?? ""
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
+
+type AuthCred = { session: string } | { idToken: string }
+
+interface StoredSession {
+  token: string
+  expiresAt: string
+  email?: string
+  name?: string
+}
+
+interface StartSessionResult {
+  session: string
+  expiresAt: string
+  me: { email: string; name: string }
+}
+
+const SESSION_KEY = "event-admin-session"
 
 const EMPTY_FORM: EventFormData = {
   eventId: "", name: "", shortName: "", date: "", venue: "",
@@ -221,15 +241,22 @@ function decodeJwt(token: string) {
   }
 }
 
-async function gasPost(idToken: string, action: string, data?: object) {
+async function gasPost(cred: AuthCred, action: string, data?: object) {
   if (!GAS_URL) throw new Error("NEXT_PUBLIC_GAS_URL not set")
+  const body = "session" in cred
+    ? { session: cred.session, action, data }
+    : { idToken: cred.idToken, action, data }
   const res = await fetch(GAS_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain" },
-    body: JSON.stringify({ idToken, action, data }),
+    body: JSON.stringify(body),
   })
   const json = await res.json()
-  if (json.error) throw new Error(json.error)
+  if (json.error) {
+    const err = new Error(json.error) as Error & { code?: string }
+    err.code = json.code
+    throw err
+  }
   return json.result
 }
 
@@ -287,17 +314,17 @@ const INPUT = "w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 te
 
 // ─── File Upload Section ───────────────────────────────────────────────────────
 
-function FileUploadSection({ eventId, idToken }: { eventId: string; idToken: string }) {
+function FileUploadSection({ eventId, callGas }: { eventId: string; callGas: (action: string, data?: object) => Promise<unknown> }) {
   const [files, setFiles] = useState<DriveFile[] | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState("")
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    gasPost(idToken, "getEventFiles", { eventId })
-      .then(result => setFiles(result || []))
+    callGas("getEventFiles", { eventId })
+      .then(result => setFiles((result as DriveFile[]) || []))
       .catch(() => setFiles([]))
-  }, [eventId, idToken])
+  }, [eventId, callGas])
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
@@ -310,13 +337,13 @@ function FileUploadSection({ eventId, idToken }: { eventId: string; idToken: str
     setUploadError("")
     try {
       const base64 = await readFileAsBase64(file)
-      const result = await gasPost(idToken, "uploadFile", {
+      const result = await callGas("uploadFile", {
         eventId,
         fileName: file.name,
         mimeType: file.type || "application/octet-stream",
         content: base64,
       })
-      setFiles(prev => [...(prev || []), result])
+      setFiles(prev => [...(prev || []), result as DriveFile])
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "アップロードに失敗しました")
     } finally {
@@ -328,7 +355,7 @@ function FileUploadSection({ eventId, idToken }: { eventId: string; idToken: str
   async function handleDeleteFile(fileId: string) {
     if (!confirm("このファイルを削除しますか？")) return
     try {
-      await gasPost(idToken, "deleteFile", { fileId })
+      await callGas("deleteFile", { fileId })
       setFiles(prev => prev?.filter(f => f.fileId !== fileId) ?? null)
     } catch (err) {
       alert(err instanceof Error ? err.message : "削除に失敗しました")
@@ -857,12 +884,12 @@ function EventModal({
   event,
   onClose,
   onSave,
-  idToken,
+  callGas,
 }: {
   event: Partial<EventFormData> | null
   onClose: () => void
   onSave: (data: EventFormData) => Promise<void>
-  idToken: string
+  callGas: (action: string, data?: object) => Promise<unknown>
 }) {
   const [form, setForm] = useState<EventFormData>(
     event ? { ...EMPTY_FORM, ...normalizeFormEvent(event) } as EventFormData : EMPTY_FORM
@@ -971,7 +998,7 @@ function EventModal({
     try {
       await onSave(form)
       if (isEdit) {
-        await gasPost(idToken, "updateFullEvent", {
+        await callGas("updateFullEvent", {
           eventId: form.eventId,
           carousel: slides,
           quickLinks,
@@ -1411,7 +1438,7 @@ function EventModal({
           {isEdit && (
             <>
               <SectionDivider label="資料ファイル" />
-              <FileUploadSection eventId={form.eventId} idToken={idToken} />
+              <FileUploadSection eventId={form.eventId} callGas={callGas} />
             </>
           )}
 
@@ -1490,6 +1517,8 @@ export function AdminShell({
 }) {
   const [user, setUser] = useState<AdminUser | null>(null)
   const [idToken, setIdToken] = useState<string | null>(null)
+  const [session, setSession] = useState<string | null>(null)
+  const [accessDenied, setAccessDenied] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [events, setEvents] = useState<AdminEvent[] | null>(null)
   const [gasError, setGasError] = useState("")
@@ -1501,24 +1530,136 @@ export function AdminShell({
   const [bulkLoading, setBulkLoading] = useState(false)
   const [activeTab, setActiveTab] = useState<"events" | "data">("events")
   const signInRef = useRef<HTMLDivElement>(null)
+  const autoLoggedIn = useRef(false)
 
   const isConfigured = !!GAS_URL && !!GOOGLE_CLIENT_ID
 
-  const handleCredential = useCallback(async (response: GoogleCredential) => {
-    const payload = decodeJwt(response.credential)
-    if (!payload) return
-    setUser({ email: payload.email, name: payload.name, picture: payload.picture })
-    setIdToken(response.credential)
+  const cred = useMemo<AuthCred | null>(
+    () => session ? { session } : idToken ? { idToken } : null,
+    [session, idToken]
+  )
+
+  const loadEvents_ = useCallback(async (usedCred: AuthCred) => {
     setLoading(true)
     setGasError("")
     try {
-      const result = await gasPost(response.credential, "getEvents")
+      const result = await gasPost(usedCred, "getEvents")
       setEvents(result || [])
     } catch (err) {
       setGasError(err instanceof Error ? err.message : "読み込みエラー")
     } finally {
       setLoading(false)
     }
+  }, [])
+
+  const callGas = useCallback(async (action: string, data?: object) => {
+    if (!cred) throw new Error("ログインが必要です")
+    try {
+      return await gasPost(cred, action, data)
+    } catch (err) {
+      const code = (err as { code?: string }).code
+      if (code === "SESSION_EXPIRED" || code === "ACCESS_DENIED") {
+        setSession(null)
+        setIdToken(null)
+        setUser(null)
+        setEvents(null)
+        if (code === "ACCESS_DENIED") {
+          setAccessDenied(err instanceof Error ? err.message : "このアカウントは使えません")
+        }
+        try { localStorage.removeItem(SESSION_KEY) } catch {}
+        window.google?.accounts.id.disableAutoSelect()
+      }
+      throw err
+    }
+  }, [cred])
+
+  const doStartSession_ = useCallback(async (params: { idToken?: string; ticket?: string }): Promise<string | null> => {
+    if (!GAS_URL) return null
+    try {
+      const reqBody: Record<string, string | undefined> = { action: "startSession" }
+      if (params.idToken) reqBody.idToken = params.idToken
+      if (params.ticket) reqBody.ticket = params.ticket
+      const res = await fetch(GAS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify(reqBody),
+      })
+      const json = await res.json()
+      if (!json.ok || !json.result?.session) return null
+      const result = json.result as StartSessionResult
+      setSession(result.session)
+      setUser({ email: result.me.email, name: result.me.name })
+      try {
+        localStorage.setItem(SESSION_KEY, JSON.stringify({
+          token: result.session,
+          expiresAt: result.expiresAt,
+          email: result.me.email,
+          name: result.me.name,
+        } satisfies StoredSession))
+      } catch {}
+      return result.session
+    } catch { return null }
+  }, [])
+
+  const handleCredential = useCallback(async (response: GoogleCredential) => {
+    const payload = decodeJwt(response.credential)
+    if (!payload) return
+    setLoading(true)
+    setGasError("")
+    setAccessDenied(null)
+
+    const newSession = await doStartSession_({ idToken: response.credential })
+    if (newSession) {
+      await loadEvents_({ session: newSession })
+      return
+    }
+
+    // Fallback: GAS not yet updated — use idToken directly
+    const rawToken = response.credential
+    setUser({ email: payload.email, name: payload.name, picture: payload.picture })
+    setIdToken(rawToken)
+    try {
+      const result = await gasPost({ idToken: rawToken }, "getEvents")
+      setEvents(result || [])
+    } catch (err) {
+      setGasError(err instanceof Error ? err.message : "読み込みエラー")
+    } finally {
+      setLoading(false)
+    }
+  }, [doStartSession_, loadEvents_])
+
+  useEffect(() => {
+    if (!isConfigured) return
+
+    // 1. #fsif_ticket= from URL
+    const hash = window.location.hash
+    const ticketMatch = hash.match(/(?:^|[&#])fsif_ticket=([^&#]+)/)
+    if (ticketMatch) {
+      const ticket = decodeURIComponent(ticketMatch[1])
+      history.replaceState(null, "", window.location.pathname + window.location.search)
+      doStartSession_({ ticket }).then(newSession => {
+        if (newSession) {
+          autoLoggedIn.current = true
+          loadEvents_({ session: newSession })
+        }
+      })
+      return
+    }
+
+    // 2. Restore session from localStorage
+    try {
+      const stored = localStorage.getItem(SESSION_KEY)
+      if (stored) {
+        const data: StoredSession = JSON.parse(stored)
+        if (new Date(data.expiresAt).getTime() - Date.now() > 60 * 1000) {
+          setSession(data.token)
+          setUser({ email: data.email ?? "", name: data.name ?? data.email ?? "" })
+          autoLoggedIn.current = true
+          loadEvents_({ session: data.token })
+        }
+      }
+    } catch {}
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -1532,6 +1673,8 @@ export function AdminShell({
       window.google?.accounts.id.initialize({
         client_id: GOOGLE_CLIENT_ID,
         callback: handleCredential,
+        auto_select: true,
+        use_fedcm_for_prompt: true,
       })
       if (signInRef.current) {
         window.google?.accounts.id.renderButton(signInRef.current, {
@@ -1540,17 +1683,20 @@ export function AdminShell({
           locale: "ja",
         })
       }
+      if (!autoLoggedIn.current) {
+        window.google?.accounts.id.prompt()
+      }
     }
     document.head.appendChild(script)
     return () => { document.head.removeChild(script) }
   }, [isConfigured, handleCredential])
 
   async function handlePublishToggle(ev: AdminEvent) {
-    if (!idToken) return
+    if (!cred) return
     const isPublished = ev.published === true || ev.published === "TRUE"
     setActionLoading(ev.eventId + ":publish")
     try {
-      await gasPost(idToken, isPublished ? "unpublishEvent" : "publishEvent", { eventId: ev.eventId })
+      await callGas(isPublished ? "unpublishEvent" : "publishEvent", { eventId: ev.eventId })
       setEvents(prev => prev?.map(e => e.eventId === ev.eventId ? { ...e, published: !isPublished } : e) ?? null)
     } catch (err) {
       alert(err instanceof Error ? err.message : "エラー")
@@ -1560,11 +1706,11 @@ export function AdminShell({
   }
 
   async function handleDelete(ev: AdminEvent) {
-    if (!idToken) return
+    if (!cred) return
     if (!confirm(`「${ev.name}」を削除しますか？この操作は元に戻せません。`)) return
     setActionLoading(ev.eventId + ":delete")
     try {
-      await gasPost(idToken, "deleteEvent", { eventId: ev.eventId })
+      await callGas("deleteEvent", { eventId: ev.eventId })
       setEvents(prev => prev?.filter(e => e.eventId !== ev.eventId) ?? null)
     } catch (err) {
       alert(err instanceof Error ? err.message : "エラー")
@@ -1574,24 +1720,24 @@ export function AdminShell({
   }
 
   async function handleSave(data: EventFormData) {
-    if (!idToken) return
+    if (!cred) return
     const isEdit = events?.some(e => e.eventId === data.eventId)
     const normalized: EventFormData = {
       ...data,
       published: data.published === true || (data.published as unknown) === "TRUE",
       noindex: data.noindex === true || (data.noindex as unknown) === "TRUE",
     }
-    await gasPost(idToken, isEdit ? "updateEvent" : "createEvent", normalized)
-    const result = await gasPost(idToken, "getEvents")
-    setEvents(result || [])
+    await callGas(isEdit ? "updateEvent" : "createEvent", normalized)
+    const result = await callGas("getEvents")
+    setEvents((result as AdminEvent[]) || [])
   }
 
   async function handleTriggerBuild() {
-    if (!idToken) return
+    if (!cred) return
     if (!confirm("GitHub Actionsでビルドをトリガーしますか？")) return
     setBuildState("loading")
     try {
-      await gasPost(idToken, "triggerBuild")
+      await callGas("triggerBuild")
       setBuildState("done")
       setTimeout(() => setBuildState("idle"), 5000)
     } catch (err) {
@@ -1604,9 +1750,12 @@ export function AdminShell({
   function logout() {
     setUser(null)
     setIdToken(null)
+    setSession(null)
+    setAccessDenied(null)
     setEvents(null)
     setSelectedIds(new Set())
     setSearchQuery("")
+    try { localStorage.removeItem(SESSION_KEY) } catch {}
     window.google?.accounts.id.disableAutoSelect()
     if (signInRef.current) {
       window.google?.accounts.id.renderButton(signInRef.current, {
@@ -1629,13 +1778,13 @@ export function AdminShell({
   }) ?? null
 
   async function handleBulkPublish(publish: boolean) {
-    if (!idToken || selectedIds.size === 0) return
+    if (!cred || selectedIds.size === 0) return
     if (!confirm(`選択した ${selectedIds.size} 件を${publish ? "公開" : "非公開に"}しますか？`)) return
     setBulkLoading(true)
     try {
       await Promise.all(
         Array.from(selectedIds).map(id =>
-          gasPost(idToken, publish ? "publishEvent" : "unpublishEvent", { eventId: id })
+          callGas(publish ? "publishEvent" : "unpublishEvent", { eventId: id })
         )
       )
       setEvents(prev => prev?.map(e =>
@@ -1669,49 +1818,69 @@ export function AdminShell({
 
   return (
     <>
-      {/* ── Slim admin bar ───────────────────────────────────────────────── */}
-      {isConfigured && (
-        <div className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur border-b border-zinc-800/60">
-          <div className="max-w-5xl mx-auto px-4 py-2 flex items-center gap-3">
-            {user ? (
-              <>
-                <span className="text-[10px] font-bold tracking-widest text-zinc-600 mr-auto uppercase">
-                  ● 管理モード
-                </span>
-                <button
-                  onClick={handleTriggerBuild}
-                  disabled={buildState === "loading"}
-                  title="GitHub Actions でビルドをトリガー"
-                  className={`flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg border transition-colors ${
-                    buildState === "done" ? "bg-emerald-500/20 border-emerald-500/30 text-emerald-400"
-                    : buildState === "error" ? "bg-red-500/20 border-red-500/30 text-red-400"
-                    : "bg-zinc-900 border-zinc-700 text-zinc-400 hover:border-zinc-500"
-                  }`}
-                >
-                  {buildState === "loading" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                  {buildState === "done" ? "開始済み" : buildState === "error" ? "失敗" : "ビルド"}
-                </button>
-                <div className="flex items-center gap-2">
-                  {user.picture && <img src={user.picture} alt="" className="w-5 h-5 rounded-full" />}
-                  <span className="text-xs text-zinc-500 hidden sm:inline">{user.name ?? user.email}</span>
-                  <button onClick={logout} title="ログアウト"
-                    className="p-1.5 text-zinc-600 hover:text-zinc-300 transition-colors">
-                    <LogOut className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <span className="text-[10px] font-bold tracking-widest text-zinc-700 mr-auto uppercase">管理</span>
-                <div ref={signInRef} />
-              </>
+      {/* ── Login screen (not logged in) ─────────────────────────────────── */}
+      {isConfigured && !user && (
+        <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4">
+          <div className="text-center space-y-6 max-w-xs w-full">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/CB_icon.png" alt="Cosmo Base" width={64} height={64} className="rounded-xl mx-auto" />
+            <div>
+              <h1 className="text-xl font-bold text-white">Cosmo Base 運営ポータル</h1>
+              <p className="text-sm text-zinc-500 mt-1">ログインが必要です</p>
+            </div>
+            {accessDenied && (
+              <div className="text-left text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">
+                <p className="font-bold mb-1">このアカウントでは使えません</p>
+                <p>{accessDenied}</p>
+              </div>
             )}
+            {loading && (
+              <div className="flex items-center justify-center gap-2 text-zinc-500 text-sm">
+                <Loader2 className="w-4 h-4 animate-spin" /> ログイン中...
+              </div>
+            )}
+            {gasError && !loading && (
+              <p className="text-red-400 text-sm">{gasError}</p>
+            )}
+            <div ref={signInRef} className="flex justify-center" />
           </div>
         </div>
       )}
 
-      {/* ── Full portal ──────────────────────────────────────────────────── */}
-      <div className="min-h-screen bg-zinc-950 text-white">
+      {/* ── Slim admin bar (logged in) ────────────────────────────────────── */}
+      {user && (
+        <div className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur border-b border-zinc-800/60">
+          <div className="max-w-5xl mx-auto px-4 py-2 flex items-center gap-3">
+            <span className="text-[10px] font-bold tracking-widest text-zinc-600 mr-auto uppercase">
+              ● 管理モード
+            </span>
+            <button
+              onClick={handleTriggerBuild}
+              disabled={buildState === "loading"}
+              title="GitHub Actions でビルドをトリガー"
+              className={`flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg border transition-colors ${
+                buildState === "done" ? "bg-emerald-500/20 border-emerald-500/30 text-emerald-400"
+                : buildState === "error" ? "bg-red-500/20 border-red-500/30 text-red-400"
+                : "bg-zinc-900 border-zinc-700 text-zinc-400 hover:border-zinc-500"
+              }`}
+            >
+              {buildState === "loading" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              {buildState === "done" ? "開始済み" : buildState === "error" ? "失敗" : "ビルド"}
+            </button>
+            <div className="flex items-center gap-2">
+              {user.picture && <img src={user.picture} alt="" className="w-5 h-5 rounded-full" />}
+              <span className="text-xs text-zinc-500 hidden sm:inline">{user.name ?? user.email}</span>
+              <button onClick={logout} title="ログアウト"
+                className="p-1.5 text-zinc-600 hover:text-zinc-300 transition-colors">
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Full portal (logged in) ──────────────────────────────────────── */}
+      {user && (<div className="min-h-screen bg-zinc-950 text-white">
         <OperatorModeSetter />
         <div className="max-w-5xl mx-auto px-4 py-10">
 
@@ -1745,17 +1914,16 @@ export function AdminShell({
           )}
 
           {/* ── Data tab ─────────────────────────────────────────────────── */}
-          {user && activeTab === "data" && (
+          {activeTab === "data" && (
             <section className="mb-12">
               <AdminStats
-                idToken={idToken!}
-                gasPost={gasPost as (idToken: string, action: string, data?: object) => Promise<StatsData>}
+                callGas={callGas as (action: string, data?: object) => Promise<StatsData>}
               />
             </section>
           )}
 
           {/* ── Events section ───────────────────────────────────────────── */}
-          <section className={`mb-12 ${user && activeTab === "data" ? "hidden" : ""}`}>
+          <section className={`mb-12 ${activeTab === "data" ? "hidden" : ""}`}>
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-xs font-bold uppercase tracking-widest text-zinc-500">
                 イベントページ
@@ -1928,40 +2096,10 @@ export function AdminShell({
               </>
             )}
 
-            {/* Non-admin: static event cards */}
-            {!user && (
-              <div className="space-y-3">
-                {staticEvents.map(ev => {
-                  const s = STATUS_CONFIG[ev.status]
-                  return (
-                    <Link key={ev.id} href={`${ev.path}?ref=list`}
-                      className="flex items-center gap-4 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 hover:border-zinc-600 hover:bg-zinc-800/60 transition-colors group">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src="/CB_icon.png" alt="Cosmo Base" width={36} height={36} className="rounded-lg shrink-0 opacity-80" />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-bold text-white text-sm">{ev.fullName}</span>
-                          <span className={`inline-flex items-center gap-1.5 text-[10px] font-bold px-2 py-0.5 rounded-full ${s.bg} ${s.border} border`}>
-                            <span className={`w-1.5 h-1.5 rounded-full ${s.dot}`} />
-                            {s.label}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap gap-x-4 gap-y-0.5 mt-1 text-xs text-zinc-500">
-                          <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{ev.date}</span>
-                          <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />{ev.venue}</span>
-                          <span className="text-zinc-600">{ev.type}</span>
-                        </div>
-                      </div>
-                      <ExternalLink className="w-4 h-4 shrink-0 text-zinc-600 group-hover:text-zinc-400 transition-colors" />
-                    </Link>
-                  )
-                })}
-              </div>
-            )}
           </section>
 
           {/* ── Spreadsheet link ─────────────────────────────────────────── */}
-          {spreadsheetUrl && (!user || activeTab === "events") && (
+          {spreadsheetUrl && activeTab === "events" && (
             <div className="mb-8">
               <a
                 href={spreadsheetUrl}
@@ -1977,7 +2115,7 @@ export function AdminShell({
           )}
 
           {/* ── Tools ────────────────────────────────────────────────────── */}
-          <section className={`mb-12 ${user && activeTab === "data" ? "hidden" : ""}`}>
+          <section className={`mb-12 ${activeTab === "data" ? "hidden" : ""}`}>
             <h2 className="text-xs font-bold uppercase tracking-widest text-zinc-500 mb-4">
               共通コンテンツ・ツール
             </h2>
@@ -2026,7 +2164,7 @@ export function AdminShell({
           </section>
 
           {/* ── Gacha ────────────────────────────────────────────────────── */}
-          <section className={`mb-12 ${user && activeTab === "data" ? "hidden" : ""}`}>
+          <section className={`mb-12 ${activeTab === "data" ? "hidden" : ""}`}>
             <h2 className="text-xs font-bold uppercase tracking-widest text-zinc-500 mb-4">
               ガチャ
             </h2>
@@ -2049,15 +2187,15 @@ export function AdminShell({
           </section>
 
         </div>
-      </div>
+      </div>)}
 
       {/* ── Event Modal ──────────────────────────────────────────────────── */}
-      {modalEvent !== null && idToken && (
+      {modalEvent !== null && cred && (
         <EventModal
           event={modalEvent === "new" ? null : modalEvent}
           onClose={() => setModalEvent(null)}
           onSave={handleSave}
-          idToken={idToken}
+          callGas={callGas as (action: string, data?: object) => Promise<unknown>}
         />
       )}
     </>

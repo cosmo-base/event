@@ -292,11 +292,9 @@ function SurveySection({ data, filter }: { data: StatsData["survey"]; filter: st
 // ─── Main Component ──────────────────────────────────────────────────────────
 
 export function AdminStats({
-  idToken,
-  gasPost,
+  callGas,
 }: {
-  idToken: string
-  gasPost: (idToken: string, action: string, data?: object) => Promise<StatsData>
+  callGas: (action: string, data?: object) => Promise<StatsData>
 }) {
   const [stats, setStats] = useState<StatsData | null>(null)
   const [loading, setLoading] = useState(false)
@@ -307,7 +305,7 @@ export function AdminStats({
     setLoading(true)
     setError("")
     try {
-      const result = await gasPost(idToken, "getStats")
+      const result = await callGas("getStats")
       setStats(result)
     } catch (err) {
       setError(err instanceof Error ? err.message : "読み込みエラー")
